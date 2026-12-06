@@ -1,0 +1,31 @@
+# Staged for deletion — legacy pre-restructure content, not part of the published repo
+ToDelete/
+
+# R
+.Rhistory
+.Rdata
+.RData
+.Ruserdata
+.Rproj.user/
+*.Rproj
+
+# Quarto build artifacts
+_site/
+_freeze/
+.quarto/
+*_cache/
+*_files/
+*.rmarkdown
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE
+.vscode/
+.idea/
+
+# Environment
+.Renviron
+.env

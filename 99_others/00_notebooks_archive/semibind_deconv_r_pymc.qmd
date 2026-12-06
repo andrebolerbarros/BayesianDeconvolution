@@ -1,0 +1,386 @@
+---
+title: "Semi-Blind Deconvolution: R + PyMC"
+subtitle: "Data processing in R, Bayesian model in PyMC via reticulate"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+    theme: flatly
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+This notebook mixes R and Python in the same Quarto document via `reticulate`.
+The workflow is:
+
+1. **R** — simulate profiles, generate mixed samples, prepare data
+2. **Python (PyMC)** — build and sample the Bayesian model
+3. **R** — pull posterior draws back via `py$`, visualise
+
+Using PyMC over brms here has one concrete advantage: a **Dirichlet prior** on
+θ_B enforces `sum(θ_B) = 1` by construction, so no post-hoc normalisation is
+needed.
+
+> **PyMC version.** This notebook uses **PyMC ≥ 4** (`import pymc as pm`), not
+> the legacy PyMC3 (`import pymc3 as pm`). The modelling API is essentially
+> identical; only the import and some sampler internals differ.
+
+---
+
+## Setup
+
+### R
+
+```{r}
+#| label: r-setup
+#| cache: false
+
+library(reticulate)   # R ↔ Python bridge
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(patchwork)
+
+# Point reticulate at the Python environment that has PyMC installed.
+# Uncomment and edit ONE of the lines below to match your setup:
+# use_condaenv("pymc_env",  required = TRUE)
+# use_virtualenv("~/.venvs/pymc", required = TRUE)
+# use_python("/usr/bin/python3", required = TRUE)
+
+set.seed(42)
+theme_set(theme_bw(base_size = 12))
+
+rdirichlet <- function(n, alpha) {
+  x <- matrix(rgamma(n * length(alpha), shape = alpha), nrow = n, byrow = TRUE)
+  x / rowSums(x)
+}
+```
+
+### Python
+
+```{python}
+#| label: py-setup
+#| cache: false
+
+import numpy  as np
+import pymc   as pm
+import arviz  as az
+import pandas as pd
+
+print(f"PyMC  version: {pm.__version__}")
+print(f"ArviZ version: {az.__version__}")
+```
+
+---
+
+## 1. Simulate Data in R
+
+### 1.1 Generate Two Profiles
+
+```{r}
+#| label: r-profiles
+
+K    <- 20
+CONC <- 500   # Dirichlet precision for sampling noise
+
+conc_raw <- exp(rnorm(K, mean = 0, sd = 1.5))
+conc_A   <- conc_raw
+conc_B   <- conc_raw[sample(K)]
+
+theta_A <- as.vector(rdirichlet(1, conc_A))
+theta_B <- as.vector(rdirichlet(1, conc_B))   # ground truth — unknown to model
+
+tibble(feature = factor(paste0("f", seq_len(K)), paste0("f", seq_len(K))),
+       A = theta_A, B = theta_B) |>
+  pivot_longer(-feature, names_to = "profile", values_to = "freq") |>
+  ggplot(aes(feature, freq, fill = profile)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(A = "#2166ac", B = "#d6604d")) +
+  labs(x = NULL, y = "Relative frequency", title = "True profiles") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+### 1.2 Simulate Mixed Samples
+
+```{r}
+#| label: r-simulate
+
+alpha_grid <- c(0.10, 0.25, 0.50, 0.75, 0.90)
+n_reps     <- 4
+
+sample_meta <- tibble(
+  alpha_true = rep(alpha_grid, each = n_reps),
+  rep        = rep(seq_len(n_reps), length(alpha_grid)),
+  sample_id  = sprintf("a%02d_r%d", round(alpha_true * 100), rep)
+)
+
+rf_mat <- sapply(seq_len(nrow(sample_meta)), function(i) {
+  mix <- sample_meta$alpha_true[i] * theta_A + (1 - sample_meta$alpha_true[i]) * theta_B
+  as.vector(rdirichlet(1, CONC * mix))
+})
+rownames(rf_mat) <- paste0("f", seq_len(K))
+colnames(rf_mat) <- sample_meta$sample_id
+```
+
+### 1.3 Hand Off to Python
+
+`reticulate` converts R vectors/matrices to numpy arrays automatically.
+We explicitly transpose `rf_mat` so Python receives an **N × K** matrix
+(samples × features), which matches PyMC's broadcasting convention.
+
+```{r}
+#| label: r-handoff
+
+# These R objects become r.theta_A_py, r.y_obs_py, r.alpha_true_py in Python
+theta_A_py    <- theta_A                 # K-vector
+y_obs_py      <- t(rf_mat)              # N × K  (transpose: R is col-major)
+alpha_true_py <- sample_meta$alpha_true # N-vector (ground truth for evaluation)
+
+cat(sprintf("Passing to Python: theta_A (%d), y_obs (%d × %d)\n",
+            length(theta_A_py), nrow(y_obs_py), ncol(y_obs_py)))
+```
+
+---
+
+## 2. Bayesian Model in PyMC
+
+### 2.1 Receive Data
+
+```{python}
+#| label: py-data
+
+theta_A    = np.array(r.theta_A_py)     # (K,)
+y_obs      = np.array(r.y_obs_py)       # (N, K)
+alpha_true = np.array(r.alpha_true_py)  # (N,)  — only used for evaluation later
+
+N, K = y_obs.shape
+print(f"N samples: {N} | K features: {K}")
+print(f"y_obs col sums (should be ~1): {y_obs.sum(axis=1).round(4)}")
+```
+
+### 2.2 Model Specification
+
+The key advantage over brms: `pm.Dirichlet` puts a proper simplex prior on θ_B,
+so `sum(θ_B) = 1` is guaranteed in every posterior draw.
+
+```{python}
+#| label: py-model
+
+with pm.Model() as model:
+
+    # --- Unknowns ---
+
+    # Unknown profile B: symmetric Dirichlet (uniform over the K-simplex)
+    theta_B = pm.Dirichlet("theta_B", a=np.ones(K))
+
+    # Mixing proportions: one per sample, Beta(2, 2) weakly pulls away from 0/1
+    alpha = pm.Beta("alpha", alpha=2, beta=2, shape=N)
+
+    # --- Mixture mean (N × K) ---
+    # mu[n, g] = alpha[n] * theta_A[g] + (1 - alpha[n]) * theta_B[g]
+    mu = alpha[:, None] * theta_A[None, :] + (1 - alpha[:, None]) * theta_B[None, :]
+
+    # --- Likelihood ---
+    sigma = pm.HalfNormal("sigma", sigma=0.01)
+    y_    = pm.Normal("y_obs", mu=mu, sigma=sigma, observed=y_obs)
+
+pm.model_to_graphviz(model)   # renders in HTML output
+```
+
+### 2.3 Sample
+
+```{python}
+#| label: py-sample
+#| cache: true
+
+with model:
+    trace = pm.sample(
+        draws        = 1000,
+        tune         = 1000,
+        chains       = 4,
+        random_seed  = 42,
+        target_accept = 0.9,
+        progressbar  = True
+    )
+```
+
+### 2.4 Diagnostics
+
+```{python}
+#| label: py-diagnostics
+
+summary = az.summary(trace, var_names=["alpha", "theta_B"],
+                     stat_focus="mean", round_to=4)
+
+print(f"alpha   — R-hat range: {summary.loc[summary.index.str.startswith('alpha'), 'r_hat'].agg(['min','max']).round(4).to_dict()}")
+print(f"theta_B — R-hat range: {summary.loc[summary.index.str.startswith('theta_B'), 'r_hat'].agg(['min','max']).round(4).to_dict()}")
+```
+
+```{python}
+#| label: fig-trace-py
+#| fig-cap: "Trace plots for a sample of α parameters. Well-mixed chains indicate convergence."
+
+axes = az.plot_trace(
+    trace,
+    var_names   = ["alpha"],
+    coords      = {"alpha_dim_0": [0, 6, 12, 18]},  # indices for 4 spread samples
+    compact     = True,
+    figsize     = (10, 6)
+)
+import matplotlib.pyplot as plt
+plt.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: py-ppc
+#| fig-cap: "Posterior predictive check."
+
+with model:
+    ppc = pm.sample_posterior_predictive(trace, random_seed=42)
+
+az.plot_ppc(ppc, observed=True, num_pp_samples=50, figsize=(7, 3.5))
+plt.xlabel("Relative frequency")
+plt.title("Posterior predictive check")
+plt.tight_layout()
+plt.show()
+```
+
+### 2.5 Extract Posteriors for R
+
+```{python}
+#| label: py-extract
+
+post = trace.posterior
+
+# alpha: stack chains and draws → (n_samples, N)
+alpha_draws = post["alpha"].values.reshape(-1, N)  # (draws_total, N)
+
+alpha_mean = alpha_draws.mean(axis=0)                        # (N,)
+alpha_q025 = np.quantile(alpha_draws, 0.025, axis=0)         # (N,)
+alpha_q975 = np.quantile(alpha_draws, 0.975, axis=0)         # (N,)
+
+# theta_B: stack chains and draws → (n_samples, K)
+thetaB_draws = post["theta_B"].values.reshape(-1, K)         # (draws_total, K)
+
+thetaB_mean = thetaB_draws.mean(axis=0)                      # (K,)
+thetaB_q025 = np.quantile(thetaB_draws, 0.025, axis=0)       # (K,)
+thetaB_q975 = np.quantile(thetaB_draws, 0.975, axis=0)       # (K,)
+```
+
+---
+
+## 3. Visualise Results in R
+
+### 3.1 Pull Posteriors from Python
+
+```{r}
+#| label: r-pull
+
+# py$object_name retrieves Python objects back into R
+alpha_post <- tibble(
+  sample_id  = sample_meta$sample_id,
+  alpha_true = sample_meta$alpha_true,
+  mean       = as.numeric(py$alpha_mean),
+  q025       = as.numeric(py$alpha_q025),
+  q975       = as.numeric(py$alpha_q975)
+)
+
+thetaB_post <- tibble(
+  feature    = paste0("f", seq_len(K)),
+  true       = theta_B,
+  mean       = as.numeric(py$thetaB_mean),
+  q025       = as.numeric(py$thetaB_q025),
+  q975       = as.numeric(py$thetaB_q975)
+)
+```
+
+### 3.2 Mixing Proportion Recovery
+
+```{r}
+#| label: fig-alpha
+#| fig-height: 4.5
+#| fig-width: 4.5
+
+ggplot(alpha_post, aes(alpha_true, mean)) +
+  geom_abline(lty = 2, colour = "grey50") +
+  geom_errorbar(aes(ymin = q025, ymax = q975),
+                width = 0.015, colour = "#2166ac", alpha = 0.6) +
+  geom_point(colour = "#2166ac", size = 3) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "Posterior mean α",
+       title = "Mixing proportion recovery")
+```
+
+### 3.3 Unknown Profile Recovery
+
+No normalisation needed — the Dirichlet prior already enforces `sum(θ_B) = 1`.
+
+```{r}
+#| label: fig-thetaB
+#| fig-height: 4
+#| fig-width: 9
+
+feat_lvls <- paste0("f", seq_len(K))
+
+p_bar <- thetaB_post |>
+  mutate(feature = factor(feature, feat_lvls)) |>
+  ggplot(aes(feature)) +
+  geom_col(aes(y = true), fill = "#d6604d", alpha = 0.4, width = 0.7) +
+  geom_point(aes(y = mean), colour = "#1b7837", size = 2.5) +
+  geom_errorbar(aes(ymin = q025, ymax = q975),
+                width = 0.3, colour = "#1b7837", alpha = 0.7) +
+  labs(x = NULL, y = "Relative frequency",
+       title = "θ_B: true (red) vs estimated (green)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_sc <- ggplot(thetaB_post, aes(true, mean)) +
+  geom_abline(lty = 2, colour = "grey50") +
+  geom_errorbar(aes(ymin = q025, ymax = q975),
+                width = 0.002, colour = "#1b7837", alpha = 0.5) +
+  geom_point(colour = "#1b7837", size = 3) +
+  labs(x = "True θ_B", y = "Posterior mean θ_B",
+       title = "Feature-level θ_B recovery")
+
+p_bar + p_sc
+```
+
+### 3.4 Accuracy Metrics
+
+```{r}
+#| label: tbl-metrics
+
+bind_rows(
+  alpha_post  |> summarise(RMSE = sqrt(mean((mean - alpha_true)^2)),
+                            MAE  = mean(abs(mean - alpha_true)),
+                            Bias = mean(mean - alpha_true)) |>
+    mutate(Parameter = "α"),
+  thetaB_post |> summarise(RMSE = sqrt(mean((mean - true)^2)),
+                            MAE  = mean(abs(mean - true)),
+                            Bias = mean(mean - true)) |>
+    mutate(Parameter = "θ_B")
+) |>
+  select(Parameter, everything()) |>
+  knitr::kable(digits = 5)
+```
+
+---
+
+## Session Info
+
+```{r}
+#| cache: false
+sessionInfo()
+```
+
+```{python}
+#| cache: false
+import sys
+print(sys.version)
+print(f"numpy {np.__version__}, pymc {pm.__version__}, arviz {az.__version__}")
+```

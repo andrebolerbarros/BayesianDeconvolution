@@ -1,0 +1,295 @@
+---
+title: "Dirichlet-Multinomial deconvolution using a Bayesian Framework"
+author: "Andre Barros"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+    code-fold: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Show Code: Notebook Setup"
+
+# ~~~~~~ Libraries ~~~~~~~~ #
+library(brms)
+library(posterior)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(patchwork)
+
+# ~~~~~~ Visualization ~~~~~~ #
+theme_proj <- theme_bw() +
+  theme(
+    strip.background = element_rect(fill = "black"),
+    strip.text       = element_text(color = "white", size = 12),
+    plot.title       = element_text(size = 16, hjust = 0.5, face = "bold"),
+    plot.subtitle    = element_text(size = 12, hjust = 0.5, face = "italic")
+  )
+
+theme_set(theme_proj)
+
+# ~~~~~~ Miscellaneous ~~~~~~ #
+set.seed(42)
+options(mc.cores     = parallel::detectCores(),
+        brms.backend = "cmdstanr")
+
+
+# Minimal rdirichlet — avoids extra dependencies
+rdirichlet <- function(n, alpha) {
+  x <- matrix(rgamma(n * length(alpha), shape = alpha), nrow = n, byrow = TRUE)
+  x / rowSums(x)
+}
+```
+
+## 1. Context
+
+This notebook is focused on deconvolution analysis of mixed populations using a Bayesian framework (via `brms`). Several scenarios will be explored in this notebook:
+
+- **Scenario A:** The simplest scenario, where we can simulate two profiles and input them into the bayesian model
+
+- **Scenario B:** Scenario where we know the profile of the mixed population and one pure profile but, not the mixture proportion nor the second pure population (in this case, we also want to estimate the profile of the second pure population).
+
+We will use simulated data to test our approach, based on log-normal distributions (to force positive values). Additionally, the scenarios will cover an array of mixture proportions, saved here as $\alpha$.
+
+------------------------------------------------------------------------
+
+## 2. Scenario A - 2 Known Profiles
+
+### 2.1. Simulate the Pure Profiles
+
+We create two clearly distinct profiles: A loads on the first half of features, B on the second half. The Dirichlet concentration parameters control how "peaked" each profile is around its expected frequencies.
+
+```{r,fig.width=10,fig.height=6}
+#| label: profiles
+#| code-summary: "Show Code: Creating Pure Profiles"
+
+K <- 10000                                                             # number of features
+CONC <- 500
+
+# Concentration vectors: asymmetric between A and B
+conc_A <- exp(rnorm(K, mean = 0, sd = 0.5))
+conc_B <- exp(rnorm(K, mean = 0, sd = 1.0))
+
+# Expected (mean) relative frequencies for each profile
+theta_A <- as.vector(rdirichlet(1, conc_A))
+theta_B <- as.vector(rdirichlet(1, conc_B))
+
+# Visualise
+df_profiles = tibble(feature = paste0("f", seq_len(K)),
+                     A = theta_A, B = theta_B) |>
+              mutate(feature=factor(feature,levels=rev(paste0("f", seq_len(K)))),
+                     log_OR=log(A/B))
+
+g1 = ggplot(data=df_profiles,aes(x=A, y=B)) +
+      geom_point(size=2,alpha=.7,color="darkblue")+
+      geom_abline(slope=1,intercept=0,color="darkgrey",linetype="dashed")+
+      xlim(0,max(c(theta_A,theta_B)))+
+      ylim(0,max(c(theta_A,theta_B)))+
+      labs(x = "Rel. Frequency A", y = "Rel. frequency B",
+        subtitle = "Relative Frequency Comparisons")
+
+g2 = ggplot(data=df_profiles,aes(x=log_OR)) +
+      geom_histogram(alpha=.7,fill="darkgreen")+
+      geom_vline(xintercept=0,color="darkgrey",linetype="dashed")+
+      labs(x = "log Odds Ratio", y = "Counts",
+        subtitle = "Distribution log Odds Ratio")
+
+g1 + g2 + plot_annotation(title="Pure Profiles Comparison")
+```
+
+------------------------------------------------------------------------
+
+### 2.2. Simulate Mixed Samples
+
+For each mixing proportion $\alpha$, we draw the observed relative frequencies from a Dirichlet centred on the convex combination of the two profiles:
+
+$$y_n \;\sim\; \text{Dir}\!\left(\text{CONC} \cdot [\alpha_n\,\theta_A + (1-\alpha_n)\,\theta_B]\right)$$
+
+```{r}
+#| label: simulate
+#| code-summary: "Show Code: Simulation"
+alpha_grid <- c(0.10, 0.25, 0.50, 0.75, 0.90)
+n_reps     <- 2   # replicates per alpha level
+
+sample_meta <- tibble(
+  alpha_true = rep(alpha_grid, each = n_reps),
+  rep        = rep(seq_len(n_reps), length(alpha_grid)),
+  sample_id  = sprintf("a%02d_r%d", round(alpha_true * 100), rep)
+)
+
+# Draw one relative-frequency vector per sample
+rf_mat <- sapply(seq_len(nrow(sample_meta)), function(i) {
+  mix <- sample_meta$alpha_true[i] * theta_A + (1 - sample_meta$alpha_true[i]) * theta_B
+  as.vector(rdirichlet(1, CONC * mix))
+})
+rownames(rf_mat) <- paste0("f", seq_len(K))
+colnames(rf_mat) <- sample_meta$sample_id
+
+cat(sprintf("%d samples × %d features | col sums: %.4f – %.4f\n",
+            ncol(rf_mat), nrow(rf_mat),
+            min(colSums(rf_mat)), max(colSums(rf_mat))))
+```
+
+------------------------------------------------------------------------
+
+## 3. Build Long-Format Data for brms
+
+```{r}
+#| label: long-data
+
+long_df <- rf_mat |>
+  as.data.frame() |>
+  rownames_to_column("feature") |>
+  pivot_longer(-feature, names_to = "sample_id", values_to = "rel_freq") |>
+  mutate(
+    ref_A     = theta_A[as.integer(sub("f", "", feature))],
+    ref_B     = theta_B[as.integer(sub("f", "", feature))],
+    sample_id = factor(sample_id)
+  )
+
+glimpse(long_df)
+```
+
+------------------------------------------------------------------------
+
+## 4. Fit brms Model
+
+### Formula
+
+The model estimates one logit-scale mixing coefficient `la` per sample via a nonlinear regression:
+
+$$y_{ng} \;\sim\; \text{Normal}\!\left(\theta^A_g \cdot \sigma(la_n) + \theta^B_g \cdot (1 - \sigma(la_n)),\; \sigma\right)$$
+
+where $\sigma(\cdot) = \text{inv\_logit}(\cdot)$ maps `la` $\in \mathbb{R}$ to $\alpha \in (0,1)$.
+
+```{r}
+#| label: formula
+
+bform <- bf(
+  rel_freq ~ ref_A * inv_logit(la) + ref_B * (1 - inv_logit(la)),
+  la ~ 0 + sample_id,   # one logit-alpha per sample; no partial pooling
+  nl = TRUE
+)
+
+# sigma prior calibrated to Dirichlet noise at K = 20, CONC = 500:
+# SD(Dir) ≈ sqrt(0.05 * 0.95 / 501) ≈ 0.01
+priors <- c(
+  prior(normal(0, 2),     nlpar = "la"),
+  prior(exponential(100), class  = sigma)
+)
+```
+
+### Sampling
+
+```{r}
+#| label: fit
+
+system.time(
+  fit <- brm(
+  bform,
+  data   = long_df,
+  prior  = priors,
+  family = gaussian(),
+  chains = 4,
+  iter   = 2000,
+  warmup = 1000,
+  seed   = 42,
+  silent = 2,
+  backend = "cmdstanr"
+))
+```
+
+------------------------------------------------------------------------
+
+## 5. Diagnostics
+
+```{r}
+#| label: diagnostics
+
+la_sum <- subset(summary(fit)$fixed,
+                 grepl("^la_", rownames(summary(fit)$fixed)))
+
+cat("R-hat:    ", round(range(la_sum[, "Rhat"]),     4), "\n")
+cat("Bulk ESS: ", round(range(la_sum[, "Bulk_ESS"]), 0), "\n")
+```
+
+```{r}
+#| label: fig-ppc
+#| fig-height: 3.5
+#| fig-width: 6
+#| fig-cap: "Posterior predictive check. Light lines are 50 draws from the posterior predictive; dark line is the observed distribution."
+
+pp_check(fit, ndraws = 50) +
+  labs(x = "Relative frequency",
+       title = "Posterior predictive check")
+```
+
+------------------------------------------------------------------------
+
+## 6. Results
+
+```{r}
+#| label: extract
+
+draws   <- as_draws_df(fit)
+la_cols <- grep("^b_la_sample_id", names(draws), value = TRUE)
+
+# Back-transform to probability scale
+alpha_post <- la_cols |>
+  lapply(function(col) {
+    x <- plogis(draws[[col]])
+    tibble(sample_id = sub("^b_la_sample_id", "", col),
+           mean      = mean(x),
+           q025      = quantile(x, 0.025),
+           q975      = quantile(x, 0.975))
+  }) |>
+  bind_rows()
+
+results <- sample_meta |>
+  left_join(alpha_post, by = "sample_id")
+```
+
+```{r}
+#| label: fig-results
+#| fig-height: 5
+#| fig-width: 5
+#| fig-cap: "Posterior mean ± 95% CrI vs true mixing proportion. Points should fall on the dashed identity line if the model recovers α correctly."
+
+ggplot(results, aes(alpha_true, mean)) +
+  geom_abline(lty = 2, colour = "grey50") +
+  geom_errorbar(aes(ymin = q025, ymax = q975),
+                width = 0.015, colour = "#1b7837", alpha = 0.6) +
+  geom_point(colour = "#1b7837", size = 3) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "Posterior mean α",
+       title = "Deconvolution recovery")
+```
+
+```{r}
+#| label: tbl-rmse
+
+results |>
+  summarise(
+    RMSE = sqrt(mean((mean - alpha_true)^2)),
+    MAE  = mean(abs(mean - alpha_true)),
+    Bias = mean(mean - alpha_true)
+  ) |>
+  knitr::kable(digits = 4)
+```
+
+------------------------------------------------------------------------
+
+## Session Info
+
+```{r}
+#| cache: false
+sessionInfo()
+```

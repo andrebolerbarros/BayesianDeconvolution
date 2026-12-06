@@ -1,0 +1,655 @@
+---
+title: "RNASeq Deconvolution: A Bayesian Framework"
+author: "Andre Barros"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: flatly
+execute:
+  warning: false
+  message: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Show Code: Notebook Setup"
+
+# ~~~~~~ Libraries ~~~~~~ #
+
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(brms)
+  library(posterior)
+  library(bayesplot)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(patchwork)
+  library(nnls)
+})
+
+# ~~~~~~ Visualization ~~~~~~ #
+
+set.seed(42)
+options(mc.cores = parallel::detectCores(),
+        brms.backend = "rstan")         # swap to "cmdstanr" if preferred
+theme_set(theme_bw(base_size = 11))
+
+```
+
+------------------------------------------------------------------------
+
+## Overview
+
+This workbook develops a Bayesian-based deconvolution framework. This
+approach is thought to be *data-independent/agnostic*, by working on
+*relative frequences* (feature counts\|intensities / sum
+counts\|intensities per sample). This way, this pipeline can be applied
+to:
+
+- **RNASeq** — CPM-style relative frequencies from read counts
+- **Proteomics** — relative abundances from LFQ/iBAQ intensities
+- **Metabolomics** — relative peak areas
+- **Microbiome** — relative taxon abundances
+
+The statistical model is a linear mixture on the relative-frequency
+simplex:
+
+$$y_{ng} \;\sim\; \text{Normal}\!\left(\alpha_n\,r^A_g + (1-\alpha_n)\,r^B_g,\; \sigma\right),
+\quad \alpha_n \in (0, 1)$$
+
+where $r^A_g, r^B_g$ are normalised reference profiles and $\alpha_n$ is
+the proportion of profile A in sample $n$. The model is fitted with
+**brms**, which compiles a Stan programme automatically from a nonlinear
+R formula.
+
+> **Note on the Gaussian assumption.** A global $\sigma$ is a
+> simplification: in practice, variance scales with mean (Poisson/NB
+> behaviour for counts, log-normal for intensities). For a first-pass
+> test this is acceptable; see the *Extensions* section for
+> alternatives.
+
+## 1. Reference Transcriptional Profiles via DESeq2
+
+### 1.1 Simulate Two-Condition Dataset
+
+We use `makeExampleDESeqDataSet()` as a count simulator with realistic
+mean–dispersion structure, then run the full DESeq2 pipeline so that
+estimated means and dispersions serve as ground-truth parameters.
+
+`betaSD = 1.5` controls profile divergence — higher values make
+deconvolution easier (more features separate the two profiles).
+
+```{r}
+#| label: sim-dds
+
+n_features <- 500
+m_per_grp  <- 6
+
+dds <- makeExampleDESeqDataSet(
+  n             = n_features,
+  m             = m_per_grp * 2,
+  betaSD        = 1.5,
+  interceptMean = 8,
+  interceptSD   = 2,
+  dispMeanRel   = function(x) 4 / x + 0.1,
+  sizeFactors   = rep(1, m_per_grp * 2)
+)
+
+dds <- DESeq(dds, quiet = TRUE)
+```
+
+### 1.2 Extract Profile Parameters
+
+```{r}
+#| label: extract-profiles
+
+norm_mat <- counts(dds, normalized = TRUE)
+grp      <- dds$condition
+
+mu_A_raw <- rowMeans(norm_mat[, grp == "A"])
+mu_B_raw <- rowMeans(norm_mat[, grp == "B"])
+disp_est <- dispersions(dds)
+
+lfc <- log2((mu_B_raw + 1e-10) / (mu_A_raw + 1e-10))
+
+
+```
+
+```{r}
+#| label: fig-profiles
+#| fig-height: 4
+#| fig-width: 11
+#| fig-cap: "Left: MA plot of the two reference profiles. Right: profile A vs B (log scale). Red dashes mark the identity line."
+
+prof_df <- tibble(
+  feature = rownames(dds),
+  mu_A    = mu_A_raw,
+  mu_B    = mu_B_raw,
+  lfc,
+  mean_ab = (mu_A_raw + mu_B_raw) / 2,
+  disp    = disp_est,
+  de      = abs(lfc) > 1
+)
+
+p_ma <- ggplot(prof_df, aes(log10(mean_ab), lfc)) +
+  geom_point(aes(colour = log10(disp), shape = de), alpha = 0.55, size = 1.5) +
+  scale_colour_viridis_c("log10(disp)") +
+  scale_shape_manual("|LFC|>1", values = c(`FALSE` = 1, `TRUE` = 19)) +
+  geom_hline(yintercept = 0, lty = 2, colour = "grey50") +
+  labs(x = "log10(mean count)", y = "log2 FC (B / A)",
+       title = "MA plot of reference profiles")
+
+p_sc <- ggplot(prof_df, aes(log10(mu_A + 1), log10(mu_B + 1))) +
+  geom_point(aes(colour = de), alpha = 0.5, size = 1.5) +
+  scale_colour_manual("|LFC|>1",
+                      values = c(`FALSE` = "#9ecae1", `TRUE` = "#e6550d")) +
+  geom_abline(slope = 1, intercept = 0, lty = 2, colour = "firebrick") +
+  labs(x = "log10(Profile A + 1)", y = "log10(Profile B + 1)",
+       title = "Profile A vs B")
+
+p_ma + p_sc + plot_layout(guides = "collect")
+```
+
+------------------------------------------------------------------------
+
+## 2. Simulate Mixed Samples and Convert to Relative Frequencies
+
+### 2.1 Experimental Design
+
+```{r}
+#| label: mix-design
+
+alpha_grid <- c(0.05, 0.15, 0.25, 0.40, 0.50, 0.60, 0.75, 0.85, 0.95)
+n_reps     <- 3
+target_lib <- 5e5
+
+sample_meta <- tibble(
+  alpha_true = rep(alpha_grid, each = n_reps),
+  rep        = rep(seq_len(n_reps), times = length(alpha_grid)),
+  sample_id  = sprintf("mix_%04.2f_r%d", alpha_true, rep)
+)
+
+cat(sprintf("Mixed samples: %d  |  alpha levels: %d  |  reps/level: %d\n",
+            nrow(sample_meta), length(alpha_grid), n_reps))
+```
+
+### 2.2 Simulate NB Counts and Normalise to Relative Frequencies
+
+We simulate counts from the NB model (realistic for RNASeq), then
+immediately divide by the total per-sample count. **From this point on,
+all analysis is count-free and works on the \[0,1\] relative-frequency
+scale.**
+
+For proteomics or metabolomics, this step corresponds to dividing each
+feature's intensity by the sample total — no code changes needed
+downstream.
+
+```{r}
+#| label: sim-and-normalize
+
+# Project raw means to the probability simplex
+r_A_full <- mu_A_raw / sum(mu_A_raw)
+r_B_full <- mu_B_raw / sum(mu_B_raw)
+
+# Simulate NB counts and convert to relative frequencies
+sim_rf <- function(alpha, r_A, r_B, disp, lib) {
+  mu  <- lib * (alpha * r_A + (1 - alpha) * r_B)
+  cnt <- rnbinom(length(mu), mu = mu, size = 1 / disp)
+  cnt / sum(cnt)   # ← relative frequency; replace with intensity / sum(intensity) for other data types
+}
+
+rf_list <- lapply(seq_len(nrow(sample_meta)), function(i)
+  sim_rf(sample_meta$alpha_true[i], r_A_full, r_B_full, disp_est, target_lib))
+
+rf_mat <- do.call(cbind, rf_list)
+rownames(rf_mat) <- rownames(dds)
+colnames(rf_mat) <- sample_meta$sample_id
+
+cat(sprintf("Relative-frequency matrix: %d features × %d samples\n",
+            nrow(rf_mat), ncol(rf_mat)))
+cat(sprintf("Column sums: min = %.6f, max = %.6f (should be 1)\n",
+            min(colSums(rf_mat)), max(colSums(rf_mat))))
+```
+
+### 2.3 Select Informative Features
+
+We restrict to the top 200 features by absolute LFC and re-normalise
+their relative frequencies to sum to 1 within the subset. This keeps the
+simplex interpretation intact and speeds up sampling.
+
+```{r}
+#| label: feature-select
+
+n_top   <- 200
+top_idx <- order(abs(lfc), decreasing = TRUE)[seq_len(n_top)]
+
+# Reference profiles for the selected features (re-normalised to sub-simplex)
+r_A <- r_A_full[top_idx];  r_A <- r_A / sum(r_A)
+r_B <- r_B_full[top_idx];  r_B <- r_B / sum(r_B)
+
+# Observed relative frequencies, re-normalised within the selected features
+rf_sub <- rf_mat[top_idx, ]
+rf_sub <- sweep(rf_sub, 2, colSums(rf_sub), "/")
+
+cat(sprintf("Feature subset: %d | min |LFC|: %.2f\n",
+            n_top, min(abs(lfc)[top_idx])))
+```
+
+------------------------------------------------------------------------
+
+## 3. NNLS Deconvolution (Frequentist Baseline)
+
+NNLS solves $\hat{c} = \arg\min_{c \geq 0} \|y - Rc\|^2$ with
+$R = [r^A \; r^B]$. The proportion estimate is
+$\hat\alpha = \hat c_A / (\hat c_A + \hat c_B)$.
+
+```{r}
+#| label: nnls
+
+ref_mat <- cbind(A = r_A, B = r_B)
+
+alpha_nnls <- vapply(seq_len(ncol(rf_sub)), function(j) {
+  coef <- nnls(ref_mat, rf_sub[, j])$x
+  if (sum(coef) < 1e-12) return(NA_real_)
+  coef[1] / sum(coef)
+}, numeric(1))
+
+sample_meta$alpha_nnls <- alpha_nnls
+```
+
+------------------------------------------------------------------------
+
+## 4. Bayesian Deconvolution with brms
+
+### 4.1 Build Long-Format Data
+
+brms expects observations in long format (one row per sample × feature).
+
+```{r}
+#| label: long-data
+
+ref_df <- tibble(
+  feature = rownames(dds)[top_idx],
+  ref_A   = r_A,
+  ref_B   = r_B
+)
+
+long_df <- rf_sub |>
+  as.data.frame() |>
+  rownames_to_column("feature") |>
+  pivot_longer(-feature, names_to = "sample_id", values_to = "rel_freq") |>
+  left_join(ref_df, by = "feature") |>
+  mutate(sample_id = factor(sample_id))
+
+cat(sprintf("Long-format data: %d rows (%d features × %d samples)\n",
+            nrow(long_df), n_top, nrow(sample_meta)))
+glimpse(long_df)
+```
+
+### 4.2 Formula and Priors
+
+The core idea is a **nonlinear regression** where the mixing proportion
+$\alpha_n$ enters non-linearly via a convex combination of the two
+reference profiles.
+
+- `la ~ 0 + sample_id` gives one **logit-scale** α per sample (fixed
+  effects, no partial pooling — appropriate since samples span the full
+  \[0,1\] range).
+- `inv_logit(la)` maps $(-\infty, \infty) \to (0, 1)$, ensuring
+  $\alpha \in (0,1)$ without box constraints.
+- `Normal(0, 2)` on `la` is weakly informative:
+  $\text{logit}^{-1}(\pm 2) \approx (0.12, 0.88)$, placing mild mass
+  away from the edges without strongly pulling toward 0.5.
+
+```{r}
+#| label: formula-priors
+
+bform <- bf(
+  # Nonlinear mean structure: convex combination of reference profiles
+  rel_freq ~ ref_A * inv_logit(la) + ref_B * (1 - inv_logit(la)),
+  # One logit-alpha per sample (fixed effects, no pooling)
+  la ~ 0 + sample_id,
+  nl = TRUE   # flag this as a nonlinear model
+)
+
+priors <- c(
+  # Weakly informative on logit scale; corresponds to Beta(~1,1) shape
+  prior(normal(0, 2),    nlpar = "la"),
+  # Residual noise on proportion scale; ~half-Normal centred near 0
+  prior(normal(0, 5e-3), class = sigma, lb = 0)
+)
+```
+
+### 4.3 Prior Predictive Check
+
+Simulate from the prior before fitting to confirm the priors are
+sensible.
+
+```{r}
+#| label: prior-pred
+#| cache: true
+
+fit_prior <- brm(
+  bform,
+  data         = long_df,
+  prior        = priors,
+  family       = gaussian(),
+  sample_prior = "only",
+  chains       = 2,
+  iter         = 500,
+  seed         = 42,
+  silent       = 2
+)
+```
+
+```{r}
+#| label: fig-prior-pred
+#| fig-height: 3.5
+#| fig-width: 6
+#| fig-cap: "Prior predictive distribution vs observed data. The prior should be diffuse enough to cover the data range without being implausibly wide."
+
+pp_check(fit_prior, ndraws = 50) +
+  coord_cartesian(xlim = c(-0.05, 0.08)) +
+  labs(title = "Prior predictive check",
+       x     = "Relative frequency")
+```
+
+### 4.4 Fit Posterior
+
+```{r}
+#| label: fit-brms
+#| cache: true
+
+fit <- brm(
+  bform,
+  data   = long_df,
+  prior  = priors,
+  family = gaussian(),
+  chains = 4,
+  iter   = 2000,
+  warmup = 1000,
+  seed   = 42,
+  silent = 2
+)
+```
+
+### 4.5 Convergence Diagnostics
+
+```{r}
+#| label: diagnostics
+
+# R-hat and ESS for all la coefficients
+la_summary <- subset(summary(fit)$fixed,
+                     grepl("^la_", rownames(summary(fit)$fixed)))
+
+cat(sprintf("R-hat range : %.4f – %.4f\n",
+            min(la_summary[, "Rhat"]),    max(la_summary[, "Rhat"])))
+cat(sprintf("Bulk ESS range: %.0f – %.0f\n",
+            min(la_summary[, "Bulk_ESS"]), max(la_summary[, "Bulk_ESS"])))
+cat(sprintf("Tail ESS range: %.0f – %.0f\n",
+            min(la_summary[, "Tail_ESS"]), max(la_summary[, "Tail_ESS"])))
+```
+
+```{r}
+#| label: fig-traces
+#| fig-height: 5
+#| fig-width: 10
+#| fig-cap: "Trace plots for a representative spread of la parameters (low, mid, high α). Well-mixed chains with stable variance indicate convergence."
+
+# Select parameters spanning the alpha_true range
+trace_samples <- sample_meta$sample_id[c(1, 4, 13, 18, 22, 27)]
+trace_pars    <- paste0("b_la_sample_id", trace_samples)
+
+mcmc_trace(
+  as.array(fit),
+  pars       = trace_pars,
+  facet_args = list(ncol = 3)
+) + theme_bw(base_size = 10)
+```
+
+### 4.6 Posterior Predictive Check
+
+```{r}
+#| label: fig-ppc
+#| fig-height: 3.5
+#| fig-width: 6
+#| fig-cap: "Posterior predictive check: observed distribution vs 50 posterior-predictive replicates. Close agreement validates the Gaussian likelihood for this data."
+
+pp_check(fit, ndraws = 50) +
+  labs(title = "Posterior predictive check",
+       x     = "Relative frequency") +
+  coord_cartesian(xlim = c(-0.02, 0.06))
+```
+
+### 4.7 Extract Posterior Summaries
+
+Back-transform from logit scale (la) to probability scale (α) via
+`plogis()`.
+
+```{r}
+#| label: extract-posterior
+
+draws     <- as_draws_df(fit)
+la_cols   <- grep("^b_la_sample_id", names(draws), value = TRUE)
+
+# Extract logit-alpha draws and back-transform to (0,1)
+alpha_draws <- plogis(as.matrix(draws[, la_cols]))
+
+# Column names encode sample_id — strip prefix to recover them
+colnames(alpha_draws) <- sub("^b_la_sample_id", "", la_cols)
+
+# Per-sample posterior summaries
+alpha_post <- t(apply(alpha_draws, 2, function(x)
+  c(
+    mean = mean(x),
+    sd   = sd(x),
+    q025 = quantile(x, 0.025),
+    q975 = quantile(x, 0.975)
+  )
+))
+
+# Join back to sample metadata (align by sample_id)
+sample_meta <- sample_meta |>
+  left_join(
+    as_tibble(alpha_post, rownames = "sample_id") |>
+      rename(alpha_bayes    = mean,
+             alpha_bayes_sd = sd,
+             alpha_bayes_lo = `q025.2.5%`,
+             alpha_bayes_hi = `q975.97.5%`),
+    by = "sample_id"
+  )
+```
+
+------------------------------------------------------------------------
+
+## 5. Results and Comparison
+
+### 5.1 Recovery of True Proportions
+
+```{r}
+#| label: fig-recovery
+#| fig-height: 5
+#| fig-width: 11
+#| fig-cap: "Estimated vs true mixing proportions. Error bars on the Bayesian panel are 95% credible intervals. The dashed line is perfect recovery."
+
+p_bay <- ggplot(sample_meta, aes(alpha_true, alpha_bayes)) +
+  geom_abline(lty = 2, colour = "grey55") +
+  geom_errorbar(aes(ymin = alpha_bayes_lo, ymax = alpha_bayes_hi),
+                width = 0.008, alpha = 0.4, colour = "#1b7837") +
+  geom_point(size = 2.2, colour = "#1b7837", alpha = 0.85) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "Posterior mean",
+       title = "Bayesian (brms)",
+       subtitle = "Bars: 95% CrI")
+
+p_nls <- ggplot(sample_meta, aes(alpha_true, alpha_nnls)) +
+  geom_abline(lty = 2, colour = "grey55") +
+  geom_point(size = 2.2, colour = "#d95f02", alpha = 0.85) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "NNLS estimate",
+       title = "NNLS (baseline)")
+
+p_bay + p_nls
+```
+
+### 5.2 Residual Error
+
+```{r}
+#| label: fig-residuals
+#| fig-height: 4
+#| fig-width: 10
+#| fig-cap: "Point-wise estimation error by true α level. Systematic bias at the extremes (regression-to-the-mean) is expected in mixture models with finite data."
+
+sample_meta |>
+  mutate(
+    err_bayes = alpha_bayes - alpha_true,
+    err_nnls  = alpha_nnls  - alpha_true
+  ) |>
+  pivot_longer(c(err_bayes, err_nnls),
+               names_to = "method", values_to = "error") |>
+  mutate(method = recode(method,
+                         err_bayes = "Bayesian (brms)",
+                         err_nnls  = "NNLS")) |>
+  ggplot(aes(factor(alpha_true), error, colour = method, fill = method)) +
+  geom_hline(yintercept = 0, lty = 2, colour = "grey50") +
+  geom_boxplot(outlier.shape = NA, width = 0.5, alpha = 0.2, colour = "grey30") +
+  geom_jitter(width = 0.12, size = 2.5, alpha = 0.8) +
+  scale_colour_manual(values = c("Bayesian (brms)" = "#1b7837", "NNLS" = "#d95f02")) +
+  scale_fill_manual( values = c("Bayesian (brms)" = "#a6d96a", "NNLS" = "#fdae61")) +
+  facet_wrap(~method) +
+  labs(x = "True α", y = "Estimated − True",
+       title = "Residual error by mixing proportion") +
+  theme(legend.position = "none",
+        axis.text.x = element_text(size = 8))
+```
+
+### 5.3 Accuracy Metrics
+
+```{r}
+#| label: tbl-metrics
+
+sample_meta |>
+  summarise(
+    RMSE_Bayes = sqrt(mean((alpha_bayes - alpha_true)^2)),
+    RMSE_NNLS  = sqrt(mean((alpha_nnls  - alpha_true)^2)),
+    MAE_Bayes  = mean(abs(alpha_bayes - alpha_true)),
+    MAE_NNLS   = mean(abs(alpha_nnls  - alpha_true)),
+    Bias_Bayes = mean(alpha_bayes - alpha_true),
+    Bias_NNLS  = mean(alpha_nnls  - alpha_true)
+  ) |>
+  pivot_longer(everything(), names_sep = "_",
+               names_to = c("Metric", "Method")) |>
+  pivot_wider(names_from = Method, values_from = value) |>
+  knitr::kable(digits = 5,
+               caption = "Deconvolution accuracy: Bayesian (brms) vs NNLS")
+```
+
+### 5.4 Posterior Width vs True α
+
+```{r}
+#| label: fig-uncertainty
+#| fig-height: 3.5
+#| fig-width: 6
+#| fig-cap: "Posterior SD of α. Homogeneous uncertainty indicates the model is equally informative across the mixing range; elevated uncertainty near 0.5 would suggest reduced identifiability in the middle."
+
+ggplot(sample_meta, aes(alpha_true, alpha_bayes_sd)) +
+  geom_point(colour = "#1b7837", size = 2.5, alpha = 0.8) +
+  geom_smooth(method = "loess", se = TRUE,
+              colour = "#1b7837", fill = "#a6d96a", linewidth = 0.9) +
+  labs(x = "True α", y = "Posterior SD",
+       title = "Posterior uncertainty vs mixing proportion")
+```
+
+### 5.5 Empirical CrI Coverage
+
+```{r}
+#| label: coverage
+
+coverage <- sample_meta |>
+  summarise(
+    coverage_95 = mean(alpha_true >= alpha_bayes_lo & alpha_true <= alpha_bayes_hi),
+    n_in        = sum(alpha_true >= alpha_bayes_lo & alpha_true <= alpha_bayes_hi),
+    n_total     = n()
+  )
+
+cat(sprintf("Empirical 95%% CrI coverage: %.1f%%  (%d / %d samples)\n",
+            100 * coverage$coverage_95, coverage$n_in, coverage$n_total))
+```
+
+------------------------------------------------------------------------
+
+## 6. Notes and Extensions
+
+### Adapting to other omics data types
+
+Replace the DESeq2 simulation + NB count block with your actual data
+source. The brms model and all downstream code run unchanged:
+
+| Data type | Simulate/load | Normalise | Reference profiles |
+|------------------|------------------|------------------|------------------|
+| RNASeq | NB counts | `counts / sum(counts)` | DESeq2 estimated means |
+| Proteomics | Log-normal intensities | `intensity / sum(intensity)` | Group mean intensities |
+| Metabolomics | Positive peak areas | `area / sum(area)` | Group mean areas |
+| Microbiome | Integer OTU counts | `counts / sum(counts)` | Mean relative abundances |
+
+### Likelihood alternatives
+
+The Gaussian is a useful starting point but has two known weaknesses:
+
+1.  **Variance–mean relationship.** Relative frequencies of abundant
+    features are more precisely estimated than those of rare features
+    (Poisson noise). A **log-normal model** (`family = lognormal()`)
+    captures this:
+
+    ``` r
+    bf(log(rel_freq) ~ log(ref_A * inv_logit(la) + ref_B * (1 - inv_logit(la))),
+       la ~ 0 + sample_id, nl = TRUE)
+    ```
+
+    Note that `log` of a convex combination is not a convex combination
+    of logs — the nonlinear formula handles this correctly.
+
+2.  **Compositional structure.** Relative frequencies are inherently
+    compositional (they sum to 1). A **Dirichlet-multinomial** or
+    **logistic-normal** model respects this constraint. Neither is
+    supported natively in brms; they require custom Stan code (see
+    `brms::stancode()` as a starting template).
+
+### Partial pooling across samples
+
+Replace `la ~ 0 + sample_id` (independent fixed effects) with a
+**hierarchical** structure if samples share metadata (e.g., patient
+groups, time points):
+
+``` r
+la ~ 1 + (1 | patient_id)        # random intercept per patient
+la ~ time + (time | patient_id)  # random slope over time
+```
+
+### Extension to K \> 2 components
+
+Replace the scalar `alpha` (proportion of A) with a K-simplex via the
+stick-breaking or logistic-normal parametrisation. brms does not
+directly support this; a custom Stan model is needed.
+
+------------------------------------------------------------------------
+
+## Session Info
+
+```{r}
+#| label: session-info
+#| cache: false
+
+sessionInfo()
+```

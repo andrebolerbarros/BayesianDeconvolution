@@ -1,0 +1,336 @@
+---
+title: "Semi-Blind Deconvolution with brms"
+subtitle: "One known profile, one unknown — joint estimation of α and θ_B"
+date: today
+format:
+  html:
+    toc: true
+    embed-resources: true
+    theme: flatly
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+In full deconvolution both reference profiles are known and we only estimate α.
+Here we relax that assumption: **θ_A is known, θ_B is unknown**.
+
+The model is a bilinear reparametrisation of the mixture:
+
+$$
+y_{ng} \;=\; \underbrace{\theta^B_g}_{\text{per feature}} +
+            \left(\theta^A_g - \theta^B_g\right)
+            \underbrace{\alpha_n}_{\text{per sample}}
+            + \varepsilon_{ng}
+$$
+
+Two nonlinear parameter classes enter simultaneously:
+
+| Parameter | Indexed by | Sub-formula |
+|---|---|---|
+| `la` = logit(α) | sample | `la ~ 0 + sample_id` |
+| `thetaB` = θ_B | feature | `thetaB ~ 0 + feature` |
+
+---
+
+## Setup
+
+```{r}
+#| label: setup
+#| cache: false
+
+library(brms)
+library(posterior)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(patchwork)
+
+set.seed(42)
+options(mc.cores    = parallel::detectCores(),
+        brms.backend = "rstan")
+theme_set(theme_bw(base_size = 12))
+
+rdirichlet <- function(n, alpha) {
+  x <- matrix(rgamma(n * length(alpha), shape = alpha), nrow = n, byrow = TRUE)
+  x / rowSums(x)
+}
+```
+
+---
+
+## 1. Generate Two Profiles
+
+We generate both profiles — but **only θ_A will be used as input to the model**.
+θ_B is the ground truth we will try to recover.
+
+```{r}
+#| label: profiles
+
+K <- 20   # features
+CONC <- 500  # Dirichlet precision for sampling noise
+
+# Log-normal concentration parameters — controls how "spiky" each profile is
+conc_raw <- exp(rnorm(K, mean = 0, sd = 1.5))
+conc_A   <- conc_raw
+conc_B   <- conc_raw[sample(K)]   # same values, permuted order → same richness, different shape
+
+theta_A <- as.vector(rdirichlet(1, conc_A))
+theta_B <- as.vector(rdirichlet(1, conc_B))   # ← will be treated as unknown
+
+tibble(feature = factor(paste0("f", seq_len(K)), levels = paste0("f", seq_len(K))),
+       A = theta_A, B = theta_B) |>
+  pivot_longer(-feature, names_to = "profile", values_to = "freq") |>
+  ggplot(aes(feature, freq, fill = profile)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(A = "#2166ac", B = "#d6604d")) +
+  labs(x = NULL, y = "Relative frequency", title = "True profiles") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+---
+
+## 2. Simulate Mixed Samples
+
+```{r}
+#| label: simulate
+
+alpha_grid <- c(0.10, 0.25, 0.50, 0.75, 0.90)
+n_reps     <- 4
+
+sample_meta <- tibble(
+  alpha_true = rep(alpha_grid, each = n_reps),
+  rep        = rep(seq_len(n_reps), length(alpha_grid)),
+  sample_id  = sprintf("a%02d_r%d", round(alpha_true * 100), rep)
+)
+
+rf_mat <- sapply(seq_len(nrow(sample_meta)), function(i) {
+  mix <- sample_meta$alpha_true[i] * theta_A + (1 - sample_meta$alpha_true[i]) * theta_B
+  as.vector(rdirichlet(1, CONC * mix))
+})
+rownames(rf_mat) <- paste0("f", seq_len(K))
+colnames(rf_mat) <- sample_meta$sample_id
+```
+
+---
+
+## 3. Build Long-Format Data
+
+Only `ref_A` is included — `ref_B` is not known to the model.
+
+```{r}
+#| label: long-data
+
+long_df <- rf_mat |>
+  as.data.frame() |>
+  rownames_to_column("feature") |>
+  pivot_longer(-feature, names_to = "sample_id", values_to = "rel_freq") |>
+  mutate(
+    ref_A     = theta_A[as.integer(sub("f", "", feature))],  # known
+    # ref_B intentionally absent
+    feature   = factor(feature, levels = paste0("f", seq_len(K))),
+    sample_id = factor(sample_id)
+  )
+
+glimpse(long_df)
+```
+
+---
+
+## 4. Fit brms Model
+
+### Formula
+
+The bilinear reparametrisation `(ref_A - thetaB) * α + thetaB` expresses the mixture
+using only `ref_A` (data) and two sets of unknowns — `la` (per sample) and `thetaB`
+(per feature) — with no explicit `ref_B` in the model.
+
+```{r}
+#| label: formula
+
+bform <- bf(
+  # Equivalent to: alpha * ref_A + (1 - alpha) * thetaB
+  # Rearranged to separate sample-level and feature-level parameters
+  rel_freq ~ (ref_A - thetaB) * inv_logit(la) + thetaB,
+  la     ~ 0 + sample_id,   # logit(alpha) per sample
+  thetaB ~ 0 + feature,     # unknown profile B, one value per feature
+  nl = TRUE
+)
+
+priors <- c(
+  prior(normal(0, 2),     nlpar = "la"),
+  # thetaB values are relative frequencies: positive, typically small
+  # half-normal centred at 0 with scale 0.5 allows the data to identify the shape
+  prior(normal(0, 0.5),   nlpar = "thetaB", lb = 0),
+  prior(exponential(100), class  = sigma)
+)
+```
+
+### Sampling
+
+```{r}
+#| label: fit
+#| cache: true
+
+fit <- brm(
+  bform,
+  data   = long_df,
+  prior  = priors,
+  family = gaussian(),
+  chains = 4,
+  iter   = 2000,
+  warmup = 1000,
+  seed   = 42,
+  silent = 2
+)
+```
+
+---
+
+## 5. Diagnostics
+
+```{r}
+#| label: diagnostics
+
+s <- summary(fit)$fixed
+la_rows     <- s[grepl("^la_",     rownames(s)), , drop = FALSE]
+thetaB_rows <- s[grepl("^thetaB_", rownames(s)), , drop = FALSE]
+
+cat("--- la (logit-alpha) ---\n")
+cat("R-hat:    ", round(range(la_rows[,     "Rhat"]),     4), "\n")
+cat("Bulk ESS: ", round(range(la_rows[,     "Bulk_ESS"]), 0), "\n\n")
+cat("--- thetaB ---\n")
+cat("R-hat:    ", round(range(thetaB_rows[, "Rhat"]),     4), "\n")
+cat("Bulk ESS: ", round(range(thetaB_rows[, "Bulk_ESS"]), 0), "\n")
+```
+
+```{r}
+#| label: fig-ppc
+#| fig-height: 3.5
+#| fig-width: 6
+
+pp_check(fit, ndraws = 50) +
+  labs(x = "Relative frequency", title = "Posterior predictive check")
+```
+
+---
+
+## 6. Results
+
+### 6.1 Recovery of Mixing Proportions (α)
+
+```{r}
+#| label: extract-alpha
+
+draws   <- as_draws_df(fit)
+la_cols <- grep("^b_la_sample_id", names(draws), value = TRUE)
+
+alpha_post <- lapply(la_cols, function(col) {
+  x <- plogis(draws[[col]])
+  tibble(sample_id = sub("^b_la_sample_id", "", col),
+         mean = mean(x), q025 = quantile(x, 0.025), q975 = quantile(x, 0.975))
+}) |> bind_rows()
+
+results_alpha <- left_join(sample_meta, alpha_post, by = "sample_id")
+```
+
+```{r}
+#| label: fig-alpha
+#| fig-height: 4.5
+#| fig-width: 4.5
+#| fig-cap: "Posterior mean ± 95% CrI vs true α."
+
+ggplot(results_alpha, aes(alpha_true, mean)) +
+  geom_abline(lty = 2, colour = "grey50") +
+  geom_errorbar(aes(ymin = q025, ymax = q975),
+                width = 0.015, colour = "#2166ac", alpha = 0.6) +
+  geom_point(colour = "#2166ac", size = 3) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "Posterior mean α",
+       title = "Mixing proportion recovery")
+```
+
+### 6.2 Recovery of Unknown Profile θ_B
+
+Posteriors for `thetaB` are on an unnormalised scale (the sum-to-1 constraint was
+not enforced). We normalise post-hoc for comparison with the true θ_B.
+
+```{r}
+#| label: extract-thetaB
+
+thetaB_cols <- grep("^b_thetaB_feature", names(draws), value = TRUE)
+
+thetaB_post <- lapply(thetaB_cols, function(col) {
+  x <- draws[[col]]
+  tibble(feature = sub("^b_thetaB_feature", "", col),
+         mean    = mean(x),
+         q025    = quantile(x, 0.025),
+         q975    = quantile(x, 0.975))
+}) |>
+  bind_rows() |>
+  mutate(
+    # Normalise to probability simplex
+    mean_norm = mean / sum(mean),
+    q025_norm = q025 / sum(mean),
+    q975_norm = q975 / sum(mean),
+    feature   = factor(feature, levels = paste0("f", seq_len(K))),
+    true      = theta_B
+  )
+```
+
+```{r}
+#| label: fig-thetaB
+#| fig-height: 4
+#| fig-width: 9
+#| fig-cap: "Left: estimated (posterior mean ± 95% CrI, normalised) vs true θ_B. Right: scatter of estimated vs true per-feature frequencies."
+
+p_bar <- ggplot(thetaB_post, aes(feature)) +
+  geom_col(aes(y = true), fill = "#d6604d", alpha = 0.4, width = 0.7) +
+  geom_point(aes(y = mean_norm), colour = "#1b7837", size = 2.5) +
+  geom_errorbar(aes(ymin = q025_norm, ymax = q975_norm),
+                width = 0.3, colour = "#1b7837", alpha = 0.7) +
+  labs(x = NULL, y = "Relative frequency",
+       title = "θ_B: true (red) vs estimated (green)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_sc <- ggplot(thetaB_post, aes(true, mean_norm)) +
+  geom_abline(lty = 2, colour = "grey50") +
+  geom_errorbar(aes(ymin = q025_norm, ymax = q975_norm),
+                width = 0.002, colour = "#1b7837", alpha = 0.5) +
+  geom_point(colour = "#1b7837", size = 3) +
+  labs(x = "True θ_B", y = "Posterior mean θ_B (normalised)",
+       title = "θ_B feature-level recovery")
+
+p_bar + p_sc
+```
+
+```{r}
+#| label: tbl-metrics
+
+bind_rows(
+  results_alpha |>
+    summarise(RMSE = sqrt(mean((mean - alpha_true)^2)),
+              MAE  = mean(abs(mean - alpha_true)),
+              Bias = mean(mean - alpha_true)) |>
+    mutate(Parameter = "α"),
+  thetaB_post |>
+    summarise(RMSE = sqrt(mean((mean_norm - true)^2)),
+              MAE  = mean(abs(mean_norm - true)),
+              Bias = mean(mean_norm - true)) |>
+    mutate(Parameter = "θ_B")
+) |>
+  select(Parameter, everything()) |>
+  knitr::kable(digits = 5)
+```
+
+---
+
+## Session Info
+
+```{r}
+#| cache: false
+sessionInfo()
+```

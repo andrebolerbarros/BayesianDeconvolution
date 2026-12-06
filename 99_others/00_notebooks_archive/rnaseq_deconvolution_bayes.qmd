@@ -1,0 +1,656 @@
+---
+title: "RNASeq Deconvolution: A Bayesian Framework"
+author: "Andre Barros"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-float: true
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: flatly
+    highlight-style: github
+execute:
+  warning: false
+  message: false
+  cache: true
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Show Code: Notebook Setup"
+
+suppressPackageStartupMessages({
+  library(DESeq2)
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(patchwork)
+  library(nnls)
+  library(rstan)
+  library(bayesplot)
+})
+
+theme_proj <- theme_bw() +
+  theme(
+    strip.background = element_rect(fill = "black"),
+    strip.text       = element_text(color = "white", size = 12),
+    plot.title       = element_text(size = 16, hjust = 0.5, face = "bold"),
+    plot.subtitle    = element_text(size = 12, hjust = 0.5, face = "italic")
+  )
+
+theme_set(theme_proj)
+
+set.seed(42)
+rstan_options(auto_write = TRUE)
+options(mc.cores = parallel::detectCores())
+
+```
+
+## Overview
+
+This workbook explores computational deconvolution of bulk RNASeq data as a two-component mixture problem. Given a mixed sample whose reads originate from two distinct transcriptional programmes (profile A and B), we want to recover their relative contributions.
+
+The workflow covers three stages:
+
+1. **Reference profile estimation** — simulate a two-condition DESeq2 dataset and extract per-gene mean expression and dispersion parameters as ground-truth profiles.
+2. **Mixed sample generation** — draw synthetic bulk samples at a grid of known mixing proportions α (fraction of profile A).
+3. **Deconvolution** — recover α via (i) NNLS as a frequentist baseline and (ii) a Negative Binomial mixture model fitted with Stan, providing full posterior distributions
+   over α.
+
+The key statistical model is:
+
+$$
+y_{ng} \;\sim\; \text{NB}\!\left(\mu_{ng},\; \phi_g\right), \quad
+\mu_{ng} = L_n \cdot \bigl[\alpha_n\,\theta^A_g + (1-\alpha_n)\,\theta^B_g\bigr]
+$$
+
+where $\theta^A, \theta^B$ are normalised reference profiles (probability simplex), $L_n$ is the library size of sample $n$, $\phi_g = 1/\alpha_g^{\text{DESeq2}}$ is the NB precision parameter, and $\alpha_n \in (0,1)$ is the quantity of interest.
+
+---
+
+
+## 1. Reference Transcriptional Profiles via DESeq2
+
+### 1.1 Simulate Two-Condition Dataset
+
+`makeExampleDESeqDataSet()` draws gene-level counts from a Negative Binomial model using realistic mean–dispersion relationships. We run the full DESeq2 pipeline so that estimated parameters (means, dispersions) serve as the ground-truth for simulation.
+
+Key arguments:
+
+- `betaSD = 1.5` — standard deviation of true log2 fold changes (controls profile divergence; larger → easier deconvolution).
+- `interceptMean = 8` — log2 mean expression on the intercept (≈ moderate count levels).
+- `dispMeanRel` — mean–dispersion trend; `4/x + 0.1` approximates a typical RNASeq trend (high dispersion at low counts, asymptoting to 0.1 at high counts).
+
+```{r}
+#| label: sim-dds
+#| code-summary: "Show code - Counts Simulation"
+
+n_genes   <- 500   # total genes in simulation
+m_per_grp <- 6     # replicates per condition (A and B)
+
+dds_ref <- makeExampleDESeqDataSet(
+  n             = n_genes,
+  m             = m_per_grp * 2,
+  betaSD        = 1.5,
+  interceptMean = 8,
+  interceptSD   = 2,
+  dispMeanRel   = function(x) 4 / x + 0.1,
+  sizeFactors   = rep(1, m_per_grp * 2)   # equal library sizes for clean reference
+)
+
+dds_ref <- DESeq(dds_ref, quiet = TRUE)
+```
+
+### 1.2 Extract Profile Parameters
+
+We extract:
+
+- **mu_A, mu_B** — per-gene mean normalised counts, averaged within each condition. These are projected to the probability simplex ($\sum_g \theta_g = 1$) so that mixing proportions scale with library size independently.
+- **disp_est** — gene-wise dispersion estimates from DESeq2 (the α in Var = μ + α·μ²).
+
+```{r}
+#| label: extract-profiles
+#| code-summary: "Show Code: Parameter Extraction"
+
+
+norm_mat <- counts(dds_ref, normalized = TRUE)
+grp      <- dds_ref$condition
+
+mu_A_raw <- rowMeans(norm_mat[, grp == "A"])
+mu_B_raw <- rowMeans(norm_mat[, grp == "B"])
+disp_est <- dispersions(dds_ref)
+
+# Project to probability simplex
+mu_A <- mu_A_raw / sum(mu_A_raw)
+mu_B <- mu_B_raw / sum(mu_B_raw)
+
+# Fraction of genes with |LFC| > 1 (defines "informative" genes for deconvolution)
+lfc_vec  <- log2((mu_B + 1e-10) / (mu_A + 1e-10))
+n_de     <- sum(abs(lfc_vec) > 1)
+
+cat(sprintf(
+  "Profile correlation (A vs B): r = %.3f | genes |LFC| > 1: %d / %d",
+  cor(mu_A, mu_B), n_de, n_genes
+))
+```
+
+### 1.3 Visualise Reference Profiles
+
+```{r}
+#| label: fig-profiles
+#| fig-height: 4
+#| fig-width: 11
+#| fig-cap: "Left: MA-style summary of the two reference profiles, coloured by dispersion. Right: scatter of profile A vs B on log scale — the red diagonal marks identity (no difference)."
+
+prof_df <- tibble(
+  gene    = rownames(dds_ref),
+  mu_A    = mu_A,
+  mu_B    = mu_B,
+  lfc     = lfc_vec,
+  mean_ab = (mu_A + mu_B) / 2,
+  disp    = disp_est,
+  de      = abs(lfc_vec) > 1
+)
+
+p_ma <- ggplot(prof_df, aes(log10(mean_ab), lfc)) +
+  geom_point(aes(colour = log10(disp), shape = de), alpha = 0.55, size = 1.5) +
+  scale_colour_viridis_c("log10(disp)", option = "D") +
+  scale_shape_manual("|LFC| > 1", values = c(`FALSE` = 1, `TRUE` = 19)) +
+  geom_hline(yintercept = 0, lty = 2, colour = "grey50") +
+  labs(x = "log10(mean proportion)", y = "log2 FC (B / A)",
+       title = "MA plot of reference profiles")
+
+p_ab <- ggplot(prof_df, aes(log10(mu_A + 1e-10), log10(mu_B + 1e-10))) +
+  geom_point(aes(colour = de), alpha = 0.45, size = 1.5) +
+  scale_colour_manual("|LFC| > 1",
+                      values = c(`FALSE` = "#9ecae1", `TRUE` = "#e6550d")) +
+  geom_abline(slope = 1, intercept = 0, lty = 2, colour = "firebrick") +
+  labs(x = "log10 Profile A", y = "log10 Profile B",
+       title = "Profile A vs B")
+
+p_ma + p_ab + plot_layout(guides = "collect")
+```
+
+---
+
+## 2. Mixed Sample Generation
+
+### 2.1 Experimental Design
+
+We create a grid of mixing proportions spanning the full range [0.05, 0.95], with
+`n_reps` replicates per level. Each replicate draws fresh counts from the NB model,
+so replicates differ by sampling noise alone.
+
+```{r}
+#| label: mix-design
+
+alpha_grid <- c(0.05, 0.15, 0.25, 0.40, 0.50, 0.60, 0.75, 0.85, 0.95)
+n_reps     <- 3
+target_lib <- 5e5   # target total counts per sample
+
+sample_meta <- tibble(
+  alpha_true = rep(alpha_grid, each = n_reps),
+  rep        = rep(seq_len(n_reps), times = length(alpha_grid)),
+  sample_id  = sprintf("mix_%04.2f_r%d", alpha_true, rep)
+)
+
+cat(sprintf("Mixed samples: %d  |  alpha levels: %d  |  reps/level: %d\n",
+            nrow(sample_meta), length(alpha_grid), n_reps))
+```
+
+### 2.2 Simulate Count Matrices
+
+Each gene's expected count in a mixed sample is a convex combination of the reference
+means, scaled to the target library size. The NB size parameter is $1/\alpha_g^{\text{DESeq2}}$.
+
+```{r}
+#| label: sim-counts
+
+sim_mix <- function(alpha, mu_A, mu_B, disp, lib) {
+  # Expected counts: convex combination scaled to library size
+  mu_mix <- lib * (alpha * mu_A + (1 - alpha) * mu_B)
+  # NB with size = 1/dispersion (DESeq2 parametrisation)
+  rnbinom(length(mu_mix), mu = mu_mix, size = 1 / disp)
+}
+
+count_list <- lapply(seq_len(nrow(sample_meta)), function(i)
+  sim_mix(sample_meta$alpha_true[i], mu_A, mu_B, disp_est, target_lib))
+
+count_mat <- do.call(cbind, count_list)
+rownames(count_mat) <- rownames(dds_ref)
+colnames(count_mat) <- sample_meta$sample_id
+
+lib_sizes <- colSums(count_mat)
+
+cat(sprintf("Matrix: %d genes × %d samples\nLibrary size: %.0f–%.0f (CV = %.2f%%)\n",
+            nrow(count_mat), ncol(count_mat),
+            min(lib_sizes), max(lib_sizes),
+            100 * sd(lib_sizes) / mean(lib_sizes)))
+```
+
+---
+
+## 3. NNLS Deconvolution (Frequentist Baseline)
+
+Non-Negative Least Squares solves:
+$$\hat{c} = \arg\min_{c \geq 0} \|y - Rc\|_2^2$$
+where $R = [\theta^A \; \theta^B]$ is the reference matrix and $y$ is the CPM-normalised
+query sample. The estimated proportion of A is $\hat{c}_A / (\hat{c}_A + \hat{c}_B)$.
+
+NNLS provides a fast, point-estimate baseline with no uncertainty quantification.
+
+```{r}
+#| label: nnls-deconv
+
+ref_cpm  <- cbind(A = mu_A, B = mu_B) * 1e6   # scale simplex to CPM units
+cpm_mat  <- sweep(count_mat, 2, lib_sizes / 1e6, "/")
+
+alpha_nnls <- vapply(seq_len(ncol(cpm_mat)), function(j) {
+  fit <- nnls(ref_cpm, cpm_mat[, j])
+  coef <- fit$x
+  if (sum(coef) < 1e-12) return(NA_real_)
+  coef[1] / sum(coef)
+}, numeric(1))
+
+sample_meta$alpha_nnls <- alpha_nnls
+```
+
+---
+
+## 4. Bayesian Deconvolution with Stan
+
+### 4.1 Select Informative Genes
+
+Running Stan on all 500 genes is feasible but slow for interactive testing.
+We subset to the 200 most informative genes by absolute LFC between profiles,
+which concentrate the deconvolution signal and speed up sampling considerably.
+
+```{r}
+#| label: gene-select
+
+n_top    <- 200
+abs_lfc  <- abs(prof_df$lfc)
+top_idx  <- order(abs_lfc, decreasing = TRUE)[seq_len(n_top)]
+
+mu_A_s  <- mu_A[top_idx];  mu_A_s <- mu_A_s / sum(mu_A_s)
+mu_B_s  <- mu_B[top_idx];  mu_B_s <- mu_B_s / sum(mu_B_s)
+phi_s   <- 1 / disp_est[top_idx]    # NB precision = 1 / dispersion
+y_s     <- t(count_mat[top_idx, ])  # N × G integer matrix for Stan
+
+cat(sprintf(
+  "Gene subset: %d | min |LFC|: %.2f | mean disp: %.3f\n",
+  n_top, min(abs_lfc[top_idx]), mean(disp_est[top_idx])
+))
+```
+
+### 4.2 Stan Model Specification
+
+The model estimates a per-sample mixing proportion $\alpha_n$ under a weakly
+informative Beta(1.5, 1.5) prior (symmetric, mildly pulls away from 0 and 1).
+Gene-level dispersions are treated as fixed/known (passed as `phi` data), which
+is appropriate here since they come from a separate, well-powered DESeq2 estimation.
+
+The `generated quantities` block produces posterior-predictive replicated counts
+for sample 1, enabling model checking.
+
+```{r}
+#| label: stan-model
+
+stan_code <- "
+data {
+  int<lower=1> G;
+  int<lower=1> N;
+  array[N, G] int<lower=0> y;    // observed counts [samples × genes]
+  vector<lower=0>[G] ref_A;      // profile A: probability simplex
+  vector<lower=0>[G] ref_B;      // profile B: probability simplex
+  vector<lower=0>[G] phi;        // NB precision (= 1 / DESeq2 dispersion)
+  vector<lower=0>[N] lib;        // per-sample library sizes
+}
+parameters {
+  vector<lower=0, upper=1>[N] alpha;   // proportion of profile A in each sample
+}
+model {
+  // Prior: Beta(1.5, 1.5) — symmetric, weakly informative
+  alpha ~ beta(1.5, 1.5);
+
+  // Likelihood: NB with gene-specific precision phi
+  for (n in 1:N) {
+    vector[G] mu = lib[n] * (alpha[n] * ref_A + (1.0 - alpha[n]) * ref_B);
+    for (g in 1:G)
+      y[n, g] ~ neg_binomial_2(mu[g], phi[g]);
+  }
+}
+generated quantities {
+  // PPC replicate for sample 1 (use to check model adequacy)
+  array[G] int y_rep;
+  {
+    vector[G] mu1 = lib[1] * (alpha[1] * ref_A + (1.0 - alpha[1]) * ref_B);
+    for (g in 1:G)
+      y_rep[g] = neg_binomial_2_rng(mu1[g], phi[g]);
+  }
+}
+"
+
+stan_mod <- stan_model(model_code = stan_code, model_name = "deconv_nb")
+```
+
+### 4.3 Sample from the Posterior
+
+```{r}
+#| label: run-stan
+#| cache: true
+
+stan_dat <- list(
+  G     = ncol(y_s),
+  N     = nrow(y_s),
+  y     = y_s,
+  ref_A = mu_A_s,
+  ref_B = mu_B_s,
+  phi   = phi_s,
+  lib   = as.numeric(lib_sizes)
+)
+
+fit <- sampling(
+  stan_mod,
+  data    = stan_dat,
+  chains  = 4,
+  iter    = 2000,
+  warmup  = 1000,
+  seed    = 42,
+  control = list(adapt_delta = 0.9, max_treedepth = 12),
+  verbose = FALSE
+)
+```
+
+### 4.4 Convergence Diagnostics
+
+Minimum acceptable thresholds: $\hat{R} < 1.01$, bulk ESS > 400 per parameter,
+zero divergent transitions.
+
+```{r}
+#| label: convergence-check
+
+fit_sum  <- rstan::summary(fit, pars = "alpha")$summary
+n_div    <- sum(rstan::get_divergent_iterations(fit))
+n_max_td <- sum(rstan::get_max_treedepth_iterations(fit))
+
+cat(sprintf("R-hat    : %.4f – %.4f\n", min(fit_sum[,"Rhat"]),   max(fit_sum[,"Rhat"])))
+cat(sprintf("n_eff    : %.0f – %.0f\n",  min(fit_sum[,"n_eff"]),  max(fit_sum[,"n_eff"])))
+cat(sprintf("Divergent transitions : %d\n", n_div))
+cat(sprintf("Max treedepth hits    : %d\n", n_max_td))
+```
+
+```{r}
+#| label: fig-traces
+#| fig-height: 5
+#| fig-width: 10
+#| fig-cap: "Trace plots for a spread of α parameters (low, middle, and high mixing proportions across all 4 chains). Well-mixed chains with no trend indicate good convergence."
+
+# Select indices spanning low / middle / high alpha_true
+diag_idx <- c(1, 4, 13, 18, 22, 27)   # rows in sample_meta
+
+posterior_arr <- as.array(fit)
+
+mcmc_trace(
+  posterior_arr,
+  pars = paste0("alpha[", diag_idx, "]"),
+  facet_args = list(ncol = 3, labeller = label_parsed)
+) +
+  labs(title = "Trace plots — representative α parameters") +
+  theme_bw(base_size = 10)
+```
+
+### 4.5 Posterior Predictive Check
+
+We compare the observed count distribution for sample 1 against 100 replicated
+datasets drawn from the posterior predictive. Close agreement validates the
+NB likelihood structure.
+
+```{r}
+#| label: fig-ppc
+#| fig-height: 4
+#| fig-width: 7
+#| fig-cap: "Posterior predictive check for sample 1 (α = 0.05). The dark line is the observed distribution; light lines are posterior-predictive replicates. Discrepancies indicate model misfit."
+
+y_rep_mat <- rstan::extract(fit, "y_rep")$y_rep   # draws × G
+
+bayesplot::ppc_dens_overlay(
+  y    = log1p(y_s[1, ]),
+  yrep = log1p(y_rep_mat[sample(nrow(y_rep_mat), 100), ]),
+  alpha = 0.12
+) +
+  labs(x = "log1p(count)", title = "PPC: observed vs replicated — sample 1") +
+  theme_bw()
+```
+
+### 4.6 Posterior Interval Plot for All α
+
+```{r}
+#| label: fig-intervals
+#| fig-height: 6
+#| fig-width: 8
+#| fig-cap: "90% and 50% posterior credible intervals for all α parameters, sorted by true mixing proportion. Vertical coloured lines show the true values used for simulation."
+
+alpha_true_vals <- sample_meta$alpha_true
+
+mcmc_intervals(
+  posterior_arr,
+  pars  = paste0("alpha[", seq_len(nrow(sample_meta)), "]"),
+  prob  = 0.50,
+  prob_outer = 0.90
+) +
+  vline_at(alpha_true_vals,
+           linetype = "dashed", size = 0.4, colour = "firebrick",
+           alpha = 0.5) +
+  labs(title = "Posterior credible intervals for α",
+       subtitle = "Dashed red lines = true values",
+       x = "α (proportion of profile A)") +
+  theme_bw()
+```
+
+### 4.7 Extract Posterior Summaries
+
+```{r}
+#| label: extract-posterior
+
+alpha_draws <- rstan::extract(fit, "alpha")$alpha  # iterations × N
+
+# Per-sample posterior summary
+alpha_post <- t(apply(alpha_draws, 2, function(x)
+  c(
+    mean = mean(x),
+    sd   = sd(x),
+    q025 = unname(quantile(x, 0.025)),
+    q975 = unname(quantile(x, 0.975)),
+    q250 = unname(quantile(x, 0.25)),
+    q750 = unname(quantile(x, 0.75))
+  )
+))
+
+sample_meta$alpha_bayes    <- alpha_post[, "mean"]
+sample_meta$alpha_bayes_lo <- alpha_post[, "q025"]
+sample_meta$alpha_bayes_hi <- alpha_post[, "q975"]
+sample_meta$alpha_bayes_sd <- alpha_post[, "sd"]
+```
+
+---
+
+## 5. Results and Comparison
+
+### 5.1 Recovery of True Proportions
+
+```{r}
+#| label: fig-recovery
+#| fig-height: 5
+#| fig-width: 11
+#| fig-cap: "Estimated vs true mixing proportions for both methods. Error bars on the Bayesian panel are 95% credible intervals. The dashed diagonal marks perfect recovery."
+
+p_bay <- ggplot(sample_meta, aes(alpha_true, alpha_bayes)) +
+  geom_abline(lty = 2, colour = "grey55") +
+  geom_errorbar(aes(ymin = alpha_bayes_lo, ymax = alpha_bayes_hi),
+                width = 0.008, alpha = 0.45, colour = "#1b7837") +
+  geom_point(size = 2.2, colour = "#1b7837", alpha = 0.85) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "Posterior mean",
+       title = "Bayesian (Stan)",
+       subtitle = "Error bars: 95% CrI") +
+  theme_bw()
+
+p_nls <- ggplot(sample_meta, aes(alpha_true, alpha_nnls)) +
+  geom_abline(lty = 2, colour = "grey55") +
+  geom_point(size = 2.2, colour = "#d95f02", alpha = 0.85) +
+  coord_fixed(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "True α", y = "NNLS estimate",
+       title = "NNLS (baseline)") +
+  theme_bw()
+
+p_bay + p_nls
+```
+
+### 5.2 Residual Error by Mixing Proportion
+
+```{r}
+#| label: fig-residuals
+#| fig-height: 4
+#| fig-width: 10
+#| fig-cap: "Point-wise estimation error (estimated − true) as a function of true α. Systematic deviations at the extremes indicate regression-to-the-mean effects, common in mixture models."
+
+sample_meta |>
+  mutate(
+    err_bayes = alpha_bayes - alpha_true,
+    err_nnls  = alpha_nnls  - alpha_true
+  ) |>
+  pivot_longer(c(err_bayes, err_nnls),
+               names_to  = "method",
+               values_to = "error") |>
+  mutate(method = recode(method,
+                         err_bayes = "Bayesian (Stan)",
+                         err_nnls  = "NNLS")) |>
+  ggplot(aes(factor(alpha_true), error, colour = method, fill = method)) +
+  geom_hline(yintercept = 0, lty = 2, colour = "grey50") +
+  geom_boxplot(outlier.shape = NA, width = 0.5, alpha = 0.2, colour = "grey30") +
+  geom_jitter(width = 0.12, size = 2.5, alpha = 0.8) +
+  facet_wrap(~method) +
+  scale_colour_manual(values = c("Bayesian (Stan)" = "#1b7837", "NNLS" = "#d95f02")) +
+  scale_fill_manual( values = c("Bayesian (Stan)" = "#a6d96a", "NNLS" = "#fdae61")) +
+  labs(x = "True α", y = "Estimated − True",
+       title = "Residual error by mixing proportion") +
+  theme(legend.position = "none",
+        axis.text.x     = element_text(size = 8))
+```
+
+### 5.3 Accuracy Metrics
+
+```{r}
+#| label: tbl-metrics
+
+sample_meta |>
+  summarise(
+    RMSE_Bayes = sqrt(mean((alpha_bayes - alpha_true)^2)),
+    RMSE_NNLS  = sqrt(mean((alpha_nnls  - alpha_true)^2)),
+    MAE_Bayes  = mean(abs(alpha_bayes - alpha_true)),
+    MAE_NNLS   = mean(abs(alpha_nnls  - alpha_true)),
+    Bias_Bayes = mean(alpha_bayes - alpha_true),
+    Bias_NNLS  = mean(alpha_nnls  - alpha_true)
+  ) |>
+  pivot_longer(everything(),
+               names_sep = "_",
+               names_to  = c("Metric", "Method")) |>
+  pivot_wider(names_from = Method, values_from = value) |>
+  knitr::kable(digits = 5,
+               caption = "Deconvolution accuracy: Bayesian (Stan) vs NNLS")
+```
+
+### 5.4 Posterior Width as a Function of True α
+
+Bayesian deconvolution quantifies uncertainty per sample. This plot checks whether
+the model is more uncertain at particular mixing proportions (e.g., extreme values
+where the NB counts become dominated by one profile).
+
+```{r}
+#| label: fig-uncertainty
+#| fig-height: 3.5
+#| fig-width: 6
+#| fig-cap: "Posterior SD of α as a function of true mixing proportion. Higher uncertainty near the extremes can reflect numerical instability or reduced contrast between profiles at those proportions."
+
+ggplot(sample_meta, aes(alpha_true, alpha_bayes_sd)) +
+  geom_point(colour = "#1b7837", size = 2.5, alpha = 0.8) +
+  geom_smooth(method = "loess", se = TRUE,
+              colour  = "#1b7837", fill = "#a6d96a",
+              linewidth = 0.9) +
+  labs(x = "True α", y = "Posterior SD",
+       title = "Posterior uncertainty vs mixing proportion") +
+  theme_bw()
+```
+
+### 5.5 Coverage of Credible Intervals
+
+A 95% CrI should contain the true value in approximately 95% of samples.
+Empirical coverage lower than nominal indicates overconfident posteriors (often
+from model misspecification); higher coverage indicates conservative posteriors.
+
+```{r}
+#| label: coverage
+
+coverage <- sample_meta |>
+  mutate(
+    in_95 = alpha_true >= alpha_bayes_lo & alpha_true <= alpha_bayes_hi
+  ) |>
+  summarise(
+    coverage_95  = mean(in_95),
+    n_in         = sum(in_95),
+    n_total      = n()
+  )
+
+cat(sprintf("Empirical 95%% CrI coverage: %.1f%%  (%d / %d samples)\n",
+            100 * coverage$coverage_95, coverage$n_in, coverage$n_total))
+```
+
+---
+
+## 6. Notes and Extensions
+
+### Model assumptions and limitations
+
+- **Known reference profiles.** The model assumes $\theta^A$ and $\theta^B$ are fixed and
+  known. In practice, references are estimated from a finite number of replicates, adding
+  uncertainty not propagated here. A fully Bayesian treatment would place a prior on the
+  reference means.
+
+- **Two-component mixture.** Extension to $K$ components requires replacing the Beta prior
+  on $\alpha$ with a Dirichlet prior on the $K$-simplex:
+  `alpha ~ dirichlet(rep_vector(1.5, K))`.
+
+- **Fixed dispersions.** Gene-wise dispersions are fixed to DESeq2 estimates. They could
+  instead be treated as nuisance parameters with log-normal priors, but this substantially
+  increases computation and is rarely necessary if the reference dataset is well-powered.
+
+- **No hierarchical structure across replicates.** All samples are modelled independently.
+  A hierarchical extension would pool information across replicates sharing the same true α.
+
+### Potential extensions
+
+- **Hierarchical model** across samples sharing the same true proportion (natural if
+  multiple biological replicates are collected).
+- **Identifiability diagnostics** — examine the posterior under a flat prior to assess
+  whether the data are informative enough to identify α without prior regularisation.
+- **Comparison with dedicated deconvolution tools** — e.g., MuSiC, BayesPrism, SCDC.
+- **Robustness to profile similarity** — repeat with `betaSD = 0.5` (less DE) to
+  characterise the identification boundary.
+- **Multi-component extension** (`K > 2`) — relevant for deconvolving cell-type proportions
+  in pseudo-bulk data.
+
+---
+
+## Session Info
+
+```{r}
+#| label: session-info
+#| cache: false
+
+sessionInfo()
+```
